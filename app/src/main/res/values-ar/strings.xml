@@ -192,6 +192,7 @@
     <string name="hilal_criteria_label">معايير الهلال:</string>
 
     <string name="advanced_dnd_settings">الإعدادات المتقدمة</string>
+    <string name="zen_rule_name">وقت الصلاة (صامت تلقائي)</string>
 
     <string name="hilal_dialog_title">🌙 معلومات الهلال</string>
     <string name="hilal_dialog_title_moon">🌙 بيانات فلكية للقمر</string>

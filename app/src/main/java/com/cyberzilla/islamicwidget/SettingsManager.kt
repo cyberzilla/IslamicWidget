@@ -217,35 +217,40 @@ class SettingsManager(private val context: Context) {
 
 
     fun restoreDefaults() {
+        // Ensure any active DND rule/filter or fallback vibrate is released before clearing flags.
+        DndController.unmute(context, reason = "restore_defaults", force = true)
+
         val currentLat = latitude
         val currentLon = longitude
         val currentLocName = locationName
+        val currentZenRuleId = prefs.getString("ZEN_RULE_ID", null)
+        val currentZenLegacyCleaned = prefs.getBoolean("ZEN_LEGACY_CLEANED", false)
 
-        prefs.edit().clear().apply()
+        prefs.edit().clear().commit()
 
-        prefs.edit()
+        val editor = prefs.edit()
             .putBoolean("IS_MUTED_BY_APP_DND", false)
             .putBoolean("IS_MUTED_BY_APP_RINGER", false)
             .putBoolean("PENDING_UNMUTE", false)
             .putBoolean("IS_TEST_MODE_ACTIVE", false)
             .putBoolean("isAdzanPlaying", false)
+            .putBoolean("ZEN_LEGACY_CLEANED", currentZenLegacyCleaned)
             .remove("LAST_SCHEDULE_FINGERPRINT")
-            .apply()
+            .remove("LAST_MUTED_WINDOW_KEY")
+        if (currentZenRuleId != null) {
+            editor.putString("ZEN_RULE_ID", currentZenRuleId)
+        }
+        editor.commit()
 
         latitude = currentLat
         longitude = currentLon
         locationName = currentLocName
 
-        // === FIX: Cancel semua stale alarm dari AlarmManager ===
-        // AlarmManager alarms TIDAK ikut terhapus saat clear cache/data,
-        // sehingga harus di-cancel manual saat reset.
         cancelAllSilentAlarms()
     }
 
     /**
-     * Membatalkan SEMUA alarm MUTE/UNMUTE/ADZAN yang ter-schedule di AlarmManager.
-     * Dipanggil saat restoreDefaults() untuk mencegah stale alarm fire
-     * setelah user reset aplikasi.
+     * Membatalkan SEMUA alarm MUTE/UNMUTE/ADZAN/WAKE_UP/UNMUTE_RETRY yang ter-schedule di AlarmManager.
      */
     fun cancelAllSilentAlarms() {
         try {
@@ -255,10 +260,12 @@ class SettingsManager(private val context: Context) {
                 val rcMute = 10000 + id
                 val rcUnmute = 20000 + id
                 val rcAdzan = 30000 + id
+                val rcWakeUp = 40000 + id
 
                 val muteIntent = Intent(context, SilentModeReceiver::class.java).apply { action = "ACTION_MUTE" }
                 val unmuteIntent = Intent(context, SilentModeReceiver::class.java).apply { action = "ACTION_UNMUTE" }
                 val adzanIntent = Intent(context, SilentModeReceiver::class.java).apply { action = "ACTION_PLAY_ADZAN" }
+                val wakeUpIntent = Intent(context, SilentModeReceiver::class.java).apply { action = "ACTION_WAKE_UP" }
 
                 PendingIntent.getBroadcast(context, rcMute, muteIntent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.let {
                     alarmManager.cancel(it); it.cancel()
@@ -269,14 +276,24 @@ class SettingsManager(private val context: Context) {
                 PendingIntent.getBroadcast(context, rcAdzan, adzanIntent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.let {
                     alarmManager.cancel(it); it.cancel()
                 }
+                PendingIntent.getBroadcast(context, rcWakeUp, wakeUpIntent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.let {
+                    alarmManager.cancel(it); it.cancel()
+                }
             }
 
-            // Cancel juga alarm dari developer test mode (request codes 990x)
-            for (rc in 9901..9903) {
+            // Cancel retry unmute alarm
+            val retryUnmuteIntent = Intent(context, SilentModeReceiver::class.java).apply { action = "ACTION_UNMUTE" }
+            PendingIntent.getBroadcast(context, PrayerScheduler.RC_UNMUTE_RETRY, retryUnmuteIntent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.let {
+                alarmManager.cancel(it); it.cancel()
+            }
+
+            // Cancel juga alarm dari developer test mode (request codes 9901..9904)
+            for (rc in 9901..9904) {
                 val action = when (rc) {
                     9901 -> "ACTION_PLAY_ADZAN"
                     9902 -> "ACTION_MUTE"
                     9903 -> "ACTION_UNMUTE"
+                    9904 -> "ACTION_WAKE_UP"
                     else -> continue
                 }
                 val intent = Intent(context, SilentModeReceiver::class.java).apply { this.action = action }
@@ -288,6 +305,7 @@ class SettingsManager(private val context: Context) {
             Log.d("SettingsManager", "Semua stale alarm berhasil di-cancel")
         } catch (e: Exception) {
             Log.e("SettingsManager", "Gagal cancel stale alarms", e)
+            AdzanLogger.log(context, AdzanLogger.Event.ADZAN_ERROR, "Gagal cancelAllSilentAlarms: ${e.message}")
         }
     }
 

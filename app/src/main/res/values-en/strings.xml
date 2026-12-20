@@ -192,6 +192,7 @@
     <string name="hilal_criteria_label">Hilal Criteria:</string>
 
     <string name="advanced_dnd_settings">Advanced Settings</string>
+    <string name="zen_rule_name">Prayer Time (Auto-Silent)</string>
 
     <string name="hilal_dialog_title">🌙 Hilal Information</string>
     <string name="hilal_dialog_title_moon">🌙 Moon Astronomical Data</string>

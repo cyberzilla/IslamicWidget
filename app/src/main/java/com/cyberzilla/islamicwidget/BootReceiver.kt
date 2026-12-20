@@ -18,18 +18,16 @@ class BootReceiver : BroadcastReceiver() {
         settings.cancelAllSilentAlarms()
 
         val prefs = context.getSharedPreferences("IslamicWidgetPrefs", Context.MODE_PRIVATE)
+        // Clear volatile runtime flags only; keep IS_MUTED_BY_APP_DND / IS_MUTED_BY_APP_RINGER
+        // because zen_mode and AutomaticZenRule states persist across reboot.
+        // PrayerScheduler.ensureScheduled() reconciles them against the 3-day prayer windows.
         prefs.edit()
             .putBoolean("isAdzanPlaying", false)
             .putLong("adzanPlayStartTime", 0L)
             .putBoolean("PENDING_UNMUTE", false)
             .putBoolean("IS_TEST_MODE_ACTIVE", false)
-            // FIX: Clear mute flags saat boot. Sebelumnya flags ini persist across reboot,
-            // menyebabkan idempotency guard di SilentModeReceiver men-skip MUTE yang legitimate
-            // karena mengira device masih di-mute (padahal OS sudah reset DND saat boot).
-            .putBoolean("IS_MUTED_BY_APP_DND", false)
-            .putBoolean("IS_MUTED_BY_APP_RINGER", false)
             .remove("LAST_SCHEDULE_FINGERPRINT")
-            .apply()
+            .commit()
 
         // === FIX: SELALU jadwalkan alarm sholat, icon update, dan daily update ===
         // Sebelumnya hanya berjalan jika widget terpasang, sehingga tanpa widget

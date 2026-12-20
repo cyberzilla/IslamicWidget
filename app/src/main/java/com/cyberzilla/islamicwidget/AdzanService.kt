@@ -66,8 +66,14 @@ class AdzanService : Service() {
     private var serviceWakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
 
+    private enum class StopReason { NONE, NATURAL_COMPLETION, SAFETY_TIMEOUT, AUDIO_FOCUS_LOSS, USER_INTERRUPT }
+
     @Volatile
     private var isFadingOut = false
+    @Volatile
+    private var stopReason = StopReason.NONE
+    @Volatile
+    private var loggedUnexpectedPause = false
     private var initialAlarmVolume = -1
 
     private var mediaSession: MediaSessionCompat? = null
@@ -84,6 +90,7 @@ class AdzanService : Service() {
 
     private var volumeReceiver: BroadcastReceiver? = null
     private var volumeObserver: ContentObserver? = null
+    private var screenStateReceiver: BroadcastReceiver? = null
 
     private var prayerTimeInMillis = 0L
     private var prayerId = 0
@@ -102,43 +109,48 @@ class AdzanService : Service() {
         }
 
         if (intent.action == "ACTION_FADE_OUT") {
-            // Determine source: jika bukan dari internal (safety/completion), ini dari notifikasi
             val source = intent.getStringExtra("INTERRUPT_SOURCE") ?: "Notification tap/swipe"
             if (source != "internal") {
                 AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, source)
             }
-            fadeOutAndStop()
+            fadeOutAndStop(StopReason.USER_INTERRUPT)
             return START_NOT_STICKY
         }
 
         isFadingOut = false
+        stopReason = StopReason.NONE
+        loggedUnexpectedPause = false
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        serviceWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IslamicWidget:AdzanServiceLock")
-        if (serviceWakeLock?.isHeld == false) {
-            serviceWakeLock?.acquire(6 * 60 * 1000L)
+        try {
+            serviceWakeLock?.let { if (it.isHeld) it.release() }
+            serviceWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IslamicWidget:AdzanServiceLock").apply {
+                setReferenceCounted(false)
+            }
+            serviceWakeLock?.acquire(MAX_SERVICE_DURATION_MS)
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal acquire service wake lock", e)
+            AdzanLogger.log(this, AdzanLogger.Event.SCREEN_WAKE, "Gagal acquire serviceWakeLock: ${e.message}")
         }
 
-        // === SCREEN-ON SELAMA ADZAN ===
-        // Menjaga screen tetap menyala selama adzan berlangsung.
-        // Ini adalah solusi paling reliable untuk mencegah audio USAGE_ALARM
-        // di-pause oleh sistem saat screen off (terutama di HyperOS/MIUI).
-        // Sebelumnya menggunakan pre-wake 5 detik sebelum adzan, tapi terbukti
-        // tidak konsisten — kadang berhasil, kadang audio tetap ter-pause.
-        // Dengan screen tetap on, DND tidak akan memblokir audio stream.
+        // Keep screen on during adzan as OEM protection for HyperOS/MIUI.
         try {
+            screenWakeLock?.let { if (it.isHeld) it.release() }
             @Suppress("DEPRECATION")
             screenWakeLock = pm.newWakeLock(
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
                 "IslamicWidget:AdzanScreenOn"
-            )
+            ).apply { setReferenceCounted(false) }
             screenWakeLock?.acquire(MAX_SERVICE_DURATION_MS)
             AdzanLogger.log(this, AdzanLogger.Event.SCREEN_WAKE,
                 "Screen wake lock acquired untuk adzan (timeout=${MAX_SERVICE_DURATION_MS/1000}s)")
         } catch (e: Exception) {
             Log.e(TAG, "Gagal acquire screen wake lock", e)
+            AdzanLogger.log(this, AdzanLogger.Event.SCREEN_WAKE, "Gagal acquire screenWakeLock: ${e.message}")
         }
+
+        registerScreenStateReceiver()
 
         val settings = SettingsManager(this)
 
@@ -192,19 +204,47 @@ class AdzanService : Service() {
                 }
 
                 if (keyEvent?.action == KeyEvent.ACTION_DOWN) {
-                    AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "Media button (hardware)")
-                    fadeOutAndStop()
-                    return true
+                    val code = keyEvent.keyCode
+                    val isExplicitStopOrPause = code == KeyEvent.KEYCODE_MEDIA_STOP ||
+                        code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                        code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                        code == KeyEvent.KEYCODE_HEADSETHOOK
+                    if (isExplicitStopOrPause) {
+                        AdzanLogger.logAdzanInterrupted(
+                            this@AdzanService,
+                            prayerId,
+                            "Media button (keyCode=$code, isInteractive=${isScreenInteractive()})"
+                        )
+                        fadeOutAndStop(StopReason.USER_INTERRUPT)
+                        return true
+                    } else {
+                        AdzanLogger.log(
+                            this@AdzanService,
+                            AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                            "Media button diabaikan (keyCode=$code, isInteractive=${isScreenInteractive()})"
+                        )
+                        return false
+                    }
                 }
                 return super.onMediaButtonEvent(mediaButtonEvent)
             }
             override fun onStop() {
-                AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "MediaSession stop (sistem/earphone)")
-                fadeOutAndStop()
+                val pkg = safeControllerPackage()
+                AdzanLogger.logAdzanInterrupted(
+                    this@AdzanService,
+                    prayerId,
+                    "MediaSession stop (controller=$pkg, isInteractive=${isScreenInteractive()})"
+                )
+                fadeOutAndStop(StopReason.USER_INTERRUPT)
             }
             override fun onPause() {
-                AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "MediaSession pause (sistem/earphone)")
-                fadeOutAndStop()
+                val pkg = safeControllerPackage()
+                AdzanLogger.logAdzanInterrupted(
+                    this@AdzanService,
+                    prayerId,
+                    "MediaSession pause (controller=$pkg, isInteractive=${isScreenInteractive()})"
+                )
+                fadeOutAndStop(StopReason.USER_INTERRUPT)
             }
         })
 
@@ -218,7 +258,7 @@ class AdzanService : Service() {
             .setDeleteIntent(deletePendingIntent)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_EVENT)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(false)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -245,6 +285,17 @@ class AdzanService : Service() {
         playbackUpdateRunnable = object : Runnable {
             override fun run() {
                 if (!isFadingOut) {
+                    val playing = try { mediaPlayer?.isPlaying == true } catch (_: Exception) { false }
+                    if (!playing && !loggedUnexpectedPause) {
+                        loggedUnexpectedPause = true
+                        AdzanLogger.log(
+                            this@AdzanService,
+                            AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                            "Peringatan: MediaPlayer isPlaying=false saat !isFadingOut (isInteractive=${isScreenInteractive()})"
+                        )
+                    } else if (playing) {
+                        loggedUnexpectedPause = false
+                    }
                     updatePlaybackState()
                     playbackUpdateHandler?.postDelayed(this, 10_000)
                 }
@@ -256,7 +307,7 @@ class AdzanService : Service() {
         safetyRunnable = Runnable {
             if (!isFadingOut) {
                 AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "Safety timeout (${MAX_SERVICE_DURATION_MS/1000}s)")
-                fadeOutAndStop()
+                fadeOutAndStop(StopReason.SAFETY_TIMEOUT)
             }
         }
         safetyHandler?.postDelayed(safetyRunnable!!, MAX_SERVICE_DURATION_MS)
@@ -264,7 +315,10 @@ class AdzanService : Service() {
         return START_STICKY
     }
 
-    private fun fadeOutAndStop() {
+    private fun fadeOutAndStop(reason: StopReason) {
+        if (stopReason == StopReason.NONE) {
+            stopReason = reason
+        }
         if (isFadingOut) return
         isFadingOut = true
 
@@ -309,11 +363,14 @@ class AdzanService : Service() {
         audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
             when (focusChange) {
                 AudioManager.AUDIOFOCUS_GAIN -> {
-                    // Focus kembali (setelah notifikasi, telepon, dll).
-                    // Selalu resume — adzan TIDAK BOLEH diam sampai selesai.
+                    AdzanLogger.log(
+                        this@AdzanService,
+                        AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                        "AUDIOFOCUS_GAIN (isInteractive=${isScreenInteractive()})"
+                    )
                     if (!isAdzanStillRelevant()) {
                         Log.d(TAG, "AUDIOFOCUS_GAIN: waktu sudah lewat, stop.")
-                        fadeOutAndStop()
+                        fadeOutAndStop(StopReason.AUDIO_FOCUS_LOSS)
                         return@OnAudioFocusChangeListener
                     }
                     try {
@@ -329,19 +386,29 @@ class AdzanService : Service() {
                     // ⚠️ JANGAN UBAH KE mediaPlayer?.pause()!
                     // SENGAJA DIABAIKAN. Adzan menggunakan jalur ALARM dan
                     // tidak boleh tunduk pada transient loss (screen off, notifikasi, dll).
-                    // Jika audio tetap terpause meski kode ini benar, masalahnya
-                    // ada di DND policy — lihat SilentModeReceiver.executeMute().
-                    // Lihat class-level KDoc untuk penjelasan lengkap.
                     Log.d(TAG, "AUDIOFOCUS_LOSS_TRANSIENT diabaikan (proteksi adzan)")
+                    AdzanLogger.log(
+                        this@AdzanService,
+                        AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                        "AUDIOFOCUS_LOSS_TRANSIENT diabaikan (isInteractive=${isScreenInteractive()})"
+                    )
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                    // Juga diabaikan — adzan tidak boleh di-duck.
                     Log.d(TAG, "AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK diabaikan (proteksi adzan)")
+                    AdzanLogger.log(
+                        this@AdzanService,
+                        AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                        "AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK diabaikan (isInteractive=${isScreenInteractive()})"
+                    )
                 }
                 AudioManager.AUDIOFOCUS_LOSS -> {
-                    // Hanya permanent loss yang dihormati (misal: user buka app musik lain)
-                    AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "Audio focus loss permanen")
-                    fadeOutAndStop()
+                    AdzanLogger.log(
+                        this@AdzanService,
+                        AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                        "AUDIOFOCUS_LOSS permanen (isInteractive=${isScreenInteractive()})"
+                    )
+                    AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "Audio focus loss permanen (isInteractive=${isScreenInteractive()})")
+                    fadeOutAndStop(StopReason.AUDIO_FOCUS_LOSS)
                 }
             }
         }
@@ -372,18 +439,18 @@ class AdzanService : Service() {
     private fun isAdzanStillRelevant(): Boolean {
         if (prayerTimeInMillis == 0L) return true
         val settings = SettingsManager(this)
+        val isFriday = java.time.Instant.ofEpochMilli(prayerTimeInMillis)
+            .atZone(java.time.ZoneId.systemDefault()).dayOfWeek == java.time.DayOfWeek.FRIDAY
         val afterMinutes = when (prayerId) {
             1 -> settings.fajrAfter
-            2 -> {
-                val isFriday = java.time.LocalDate.now().dayOfWeek == java.time.DayOfWeek.FRIDAY
-                if (isFriday) settings.fridayAfter else settings.dhuhrAfter
-            }
+            2 -> if (isFriday) settings.fridayAfter else settings.dhuhrAfter
             3 -> settings.asrAfter
             4 -> settings.maghribAfter
             5 -> settings.ishaAfter
             else -> 30
         }
-        val expiryTime = prayerTimeInMillis + (afterMinutes * 60 * 1000L)
+        val effectiveAfterMin = maxOf(afterMinutes, 6)
+        val expiryTime = prayerTimeInMillis + (effectiveAfterMin * 60 * 1000L)
         return System.currentTimeMillis() <= expiryTime
     }
 
@@ -435,13 +502,16 @@ class AdzanService : Service() {
 
                 setOnInfoListener { _, what, _ ->
                     if (what == MediaPlayer.MEDIA_INFO_AUDIO_NOT_PLAYING && !isFadingOut) {
-                        // OS memberi tahu audio berhenti — langsung restart.
-                        // Watchdog juga akan menangkap ini, tapi ini lebih cepat.
                         Log.w(TAG, "MEDIA_INFO_AUDIO_NOT_PLAYING terdeteksi — force restart.")
+                        AdzanLogger.log(
+                            this@AdzanService,
+                            AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                            "MEDIA_INFO_AUDIO_NOT_PLAYING terdeteksi (isInteractive=${isScreenInteractive()})"
+                        )
                         Handler(Looper.getMainLooper()).postDelayed({
                             if (isFadingOut) return@postDelayed
                             if (!isAdzanStillRelevant()) {
-                                fadeOutAndStop()
+                                fadeOutAndStop(StopReason.AUDIO_FOCUS_LOSS)
                                 return@postDelayed
                             }
                             if (mediaPlayer?.isPlaying == false) {
@@ -449,8 +519,18 @@ class AdzanService : Service() {
                                     mediaPlayer?.start()
                                     updatePlaybackState()
                                     Log.d(TAG, "Audio force-restarted via OnInfoListener.")
+                                    AdzanLogger.log(
+                                        this@AdzanService,
+                                        AdzanLogger.Event.AUDIO_FOCUS_CHANGE,
+                                        "Force-restart berhasil via OnInfoListener (isInteractive=${isScreenInteractive()})"
+                                    )
                                 } catch (e: Exception) {
                                     Log.e(TAG, "Force restart failed: ${e.message}")
+                                    AdzanLogger.log(
+                                        this@AdzanService,
+                                        AdzanLogger.Event.ADZAN_ERROR,
+                                        "Force-restart gagal via OnInfoListener: ${e.message}"
+                                    )
                                 }
                             }
                         }, 300)
@@ -458,9 +538,20 @@ class AdzanService : Service() {
                     } else false
                 }
 
+                setOnErrorListener { _, what, extra ->
+                    Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
+                    AdzanLogger.log(
+                        this@AdzanService,
+                        AdzanLogger.Event.ADZAN_ERROR,
+                        "MediaPlayer error what=$what extra=$extra isInteractive=${isScreenInteractive()}"
+                    )
+                    stopSelf()
+                    true
+                }
+
                 setOnCompletionListener {
                     AdzanLogger.logAdzanCompleted(this@AdzanService, prayerId)
-                    fadeOutAndStop()
+                    fadeOutAndStop(StopReason.NATURAL_COMPLETION)
                 }
 
                 start()
@@ -481,8 +572,12 @@ class AdzanService : Service() {
             override fun onAdjustVolume(direction: Int) {
                 Log.d(TAG, "Tombol Volume Hardware ditekan via Provider. Stop Adzan.")
                 if (!isFadingOut) {
-                    AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "Volume hardware button")
-                    fadeOutAndStop()
+                    AdzanLogger.logAdzanInterrupted(
+                        this@AdzanService,
+                        prayerId,
+                        "Volume hardware button (isInteractive=${isScreenInteractive()})"
+                    )
+                    fadeOutAndStop(StopReason.USER_INTERRUPT)
                 }
             }
         }
@@ -492,12 +587,16 @@ class AdzanService : Service() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == "android.media.VOLUME_CHANGED_ACTION" && !isFadingOut) {
                     val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
-                    if (streamType == AudioManager.STREAM_ALARM || streamType == AudioManager.STREAM_RING) {
+                    if (streamType == AudioManager.STREAM_ALARM) {
                         val currentVol = audioManager?.getStreamVolume(AudioManager.STREAM_ALARM) ?: -1
                         if (currentVol != initialAlarmVolume && currentVol != -1) {
                             Log.d(TAG, "Deteksi perubahan Stream aktual via Broadcast. Stop Adzan.")
-                            AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "Volume stream berubah (broadcast)")
-                            fadeOutAndStop()
+                            AdzanLogger.logAdzanInterrupted(
+                                this@AdzanService,
+                                prayerId,
+                                "Volume stream ALARM berubah (broadcast, isInteractive=${isScreenInteractive()})"
+                            )
+                            fadeOutAndStop(StopReason.USER_INTERRUPT)
                         }
                     }
                 }
@@ -519,14 +618,63 @@ class AdzanService : Service() {
                 val currentAlarmVol = audioManager?.getStreamVolume(AudioManager.STREAM_ALARM) ?: -1
                 if (currentAlarmVol != initialAlarmVolume && currentAlarmVol != -1) {
                     Log.d(TAG, "Observer mendeteksi nilai absolut Volume bergeser. Stop Adzan.")
-                    AdzanLogger.logAdzanInterrupted(this@AdzanService, prayerId, "Volume observer mendeteksi perubahan")
-                    fadeOutAndStop()
+                    AdzanLogger.logAdzanInterrupted(
+                        this@AdzanService,
+                        prayerId,
+                        "Volume observer mendeteksi perubahan (isInteractive=${isScreenInteractive()})"
+                    )
+                    fadeOutAndStop(StopReason.USER_INTERRUPT)
                 }
             }
         }
         try {
             contentResolver.registerContentObserver(android.provider.Settings.System.CONTENT_URI, true, volumeObserver!!)
         } catch (e: Exception) {}
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiver != null) return
+        screenStateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val playing = try { mediaPlayer?.isPlaying == true } catch (_: Exception) { false }
+                val posMs = try { mediaPlayer?.currentPosition ?: -1 } catch (_: Exception) { -1 }
+                AdzanLogger.log(
+                    this@AdzanService,
+                    AdzanLogger.Event.SCREEN_WAKE,
+                    "Event $action saat adzan (isPlaying=$playing posMs=$posMs isFadingOut=$isFadingOut)"
+                )
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, filter)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal register screenStateReceiver", e)
+        }
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        return try {
+            (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun safeControllerPackage(): String {
+        return try {
+            mediaSession?.currentControllerInfo?.packageName ?: "unknown"
+        } catch (_: Exception) {
+            "unknown"
+        }
     }
 
     private fun createNotificationChannel(localizedContext: Context) {
@@ -556,6 +704,10 @@ class AdzanService : Service() {
         volumeObserver?.let {
             try { contentResolver.unregisterContentObserver(it) } catch (e: Exception) {}
             volumeObserver = null
+        }
+        screenStateReceiver?.let {
+            try { unregisterReceiver(it) } catch (e: Exception) {}
+            screenStateReceiver = null
         }
 
 
@@ -605,105 +757,37 @@ class AdzanService : Service() {
 
         val prefs = getSharedPreferences("IslamicWidgetPrefs", Context.MODE_PRIVATE)
         if (prefs.getBoolean("PENDING_UNMUTE", false)) {
-            // FIX: Cek apakah masih dalam silent window sebelum unmute.
-            // Jika user interrupt adzan lebih awal (misal 5 detik setelah mulai),
-            // DND harus tetap aktif sampai scheduled UNMUTE alarm fire di waktu yang benar.
-            if (isStillInsideSilentWindow()) {
-                Log.d(TAG, "PENDING_UNMUTE diabaikan: masih dalam silent window. Scheduled UNMUTE alarm akan handle.")
-                AdzanLogger.log(this, AdzanLogger.Event.UNMUTE_EXECUTED,
-                    "PENDING_UNMUTE diabaikan: masih dalam silent window, UNMUTE terjadwal akan handle")
-                prefs.edit().putBoolean("PENDING_UNMUTE", false).apply()
-            } else if (isFadingOut) {
-                // FIX: User interrupt adzan (tap/swipe notifikasi) → isFadingOut = true.
-                // Jangan langsung unmute karena scheduled UNMUTE alarm mungkin sudah fire
-                // saat adzan bermain, tapi bisa jadi belum (terutama jika afterMinutes > durasi adzan).
-                // Biarkan scheduled UNMUTE alarm atau corrective check di widget update yang
-                // akan menangani ini. Ini mencegah DND langsung OFF saat user stop adzan.
-                Log.d(TAG, "PENDING_UNMUTE diabaikan: adzan di-interrupt user, biarkan scheduled alarm handle")
-                AdzanLogger.log(this, AdzanLogger.Event.UNMUTE_EXECUTED,
-                    "PENDING_UNMUTE diabaikan: user interrupt, scheduled UNMUTE alarm akan handle")
-                prefs.edit().putBoolean("PENDING_UNMUTE", false).apply()
-            } else {
-                Log.d(TAG, "Mengeksekusi PENDING UNMUTE karena Adzan selesai secara natural.")
-                sendBroadcast(Intent(this, SilentModeReceiver::class.java).apply {
-                    action = "ACTION_UNMUTE"
-                })
-            }
-        }
-    }
-
-    /**
-     * Cek apakah waktu sekarang masih berada di dalam silent window salah satu sholat.
-     * Digunakan untuk mencegah PENDING_UNMUTE mem-bypass DND terlalu dini saat
-     * user interrupt adzan lebih awal.
-     */
-    private fun isStillInsideSilentWindow(): Boolean {
-        val settings = SettingsManager(this)
-        val latString = settings.latitude ?: return false
-        val lonString = settings.longitude ?: return false
-
-        return try {
-            val lat = latString.toDouble()
-            val lon = lonString.toDouble()
-            val today = java.time.LocalDate.now()
-            val prayerTimes = IslamicAppUtils.calculatePrayerTimes(lat, lon, settings.calculationMethod, today)
             val now = System.currentTimeMillis()
-
-            val prayerDates = listOf(
-                Pair(prayerTimes.fajr, 1),
-                Pair(prayerTimes.dhuhr, 2),
-                Pair(prayerTimes.asr, 3),
-                Pair(prayerTimes.maghrib, 4),
-                Pair(prayerTimes.isha, 5),
-            )
-
-            for ((prayerTime, id) in prayerDates) {
-                val cal = java.util.Calendar.getInstance(java.util.TimeZone.getDefault())
-                cal.time = prayerTime
-                val isFriday = cal.get(java.util.Calendar.DAY_OF_WEEK) == java.util.Calendar.FRIDAY
-
-                val beforeMillis = when (id) {
-                    1 -> settings.fajrBefore
-                    2 -> if (isFriday) settings.fridayBefore else settings.dhuhrBefore
-                    3 -> settings.asrBefore
-                    4 -> settings.maghribBefore
-                    5 -> settings.ishaBefore
-                    else -> 0
-                } * 60 * 1000L
-
-                val afterMillis = when (id) {
-                    1 -> settings.fajrAfter
-                    2 -> if (isFriday) settings.fridayAfter else settings.dhuhrAfter
-                    3 -> settings.asrAfter
-                    4 -> settings.maghribAfter
-                    5 -> settings.ishaAfter
-                    else -> 0
-                } * 60 * 1000L
-
-                val muteTime = prayerTime.time - beforeMillis
-                val unmuteTime = prayerTime.time + afterMillis
-                // Grace period sama dengan di IslamicWidgetProvider
-                val muteGraceMs = 60_000L
-                if (now >= (muteTime - muteGraceMs) && now < unmuteTime) {
-                    return true
-                }
+            val windows = PrayerScheduler.buildThreeDayWindows(this, settings)
+            if (SilentWindowCalculator.isInsideAnyWindow(now, windows)) {
+                Log.d(TAG, "PENDING_UNMUTE diabaikan: masih dalam silent window. Scheduled UNMUTE alarm akan handle.")
+                AdzanLogger.log(this, AdzanLogger.Event.UNMUTE_DEFERRED,
+                    "PENDING_UNMUTE ditahan: masih dalam silent window, UNMUTE terjadwal akan handle")
+                prefs.edit().putBoolean("PENDING_UNMUTE", false).commit()
+            } else {
+                Log.d(TAG, "Mengeksekusi PENDING_UNMUTE (stopReason=$stopReason) karena di luar silent window.")
+                prefs.edit().putBoolean("PENDING_UNMUTE", false).commit()
+                DndController.unmute(this, reason = "pending_unmute_$stopReason", force = false)
             }
-            false
-        } catch (e: Exception) {
-            Log.e(TAG, "Error checking silent window", e)
-            // Jika gagal hitung, amankan: anggap masih di window agar tidak premature unmute
-            true
         }
     }
 
     private fun updatePlaybackState() {
+        val playing = try {
+            mediaPlayer?.isPlaying == true
+        } catch (_: Exception) {
+            false
+        }
         val position = try {
             mediaPlayer?.currentPosition?.toLong() ?: 0L
-        } catch (e: Exception) { 0L }
+        } catch (_: Exception) {
+            0L
+        }
+        val state = if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
 
         mediaSession?.setPlaybackState(
             PlaybackStateCompat.Builder()
-                .setState(PlaybackStateCompat.STATE_PLAYING, position, 1f)
+                .setState(state, position, if (playing) 1f else 0f)
                 .setActions(PlaybackStateCompat.ACTION_STOP or PlaybackStateCompat.ACTION_PAUSE)
                 .build()
         )

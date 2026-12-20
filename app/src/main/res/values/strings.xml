@@ -192,6 +192,7 @@
     <string name="hilal_criteria_label">Kriteria Hilal:</string>
 
     <string name="advanced_dnd_settings">Pengaturan Lanjutan</string>
+    <string name="zen_rule_name">Waktu Sholat (Auto-Silent)</string>
 
     <string name="hilal_dialog_title">🌙 Informasi Hilal</string>
     <string name="hilal_dialog_title_moon">🌙 Data Astronomi Bulan</string>

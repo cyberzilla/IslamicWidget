@@ -31,9 +31,19 @@
             android:icon="@drawable/ic_icon_0"
             android:exported="true"
             android:configChanges="locale|layoutDirection|uiMode|fontScale|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize">
+            <meta-data
+                android:name="android.service.zen.automatic.ruleType"
+                android:value="@string/zen_rule_name" />
+            <meta-data
+                android:name="android.service.zen.automatic.ruleInstanceLimit"
+                android:value="1" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.app.action.AUTOMATIC_ZEN_RULE" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 

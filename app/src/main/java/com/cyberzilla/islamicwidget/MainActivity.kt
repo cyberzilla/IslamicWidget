@@ -184,9 +184,26 @@ class MainActivity : AppCompatActivity() {
         try {
             loadSettingsToUI()
             setupButtons()
+            handleZenRuleIntent(intent)
         } catch (e: Exception) {
             Toast.makeText(this, getString(R.string.toast_xml_error), Toast.LENGTH_LONG).show()
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleZenRuleIntent(intent)
+    }
+
+    private fun handleZenRuleIntent(intent: Intent?) {
+        if (intent?.action != NotificationManager.ACTION_AUTOMATIC_ZEN_RULE) return
+        try {
+            val dndSwitch = findViewById<View>(R.id.switch_auto_silent) ?: return
+            dndSwitch.post {
+                dndSwitch.parent?.requestChildFocus(dndSwitch, dndSwitch)
+            }
+        } catch (_: Exception) {}
     }
 
     private fun applyAppTheme(themeVal: String) {
@@ -1241,6 +1258,10 @@ class MainActivity : AppCompatActivity() {
         if (!settingsChanged) return
         settingsChanged = false
         try {
+            // Always reschedule independent of whether any widget is placed on home screen.
+            PrayerScheduler.scheduleAllPrayers(this, forceReschedule = true)
+            PrayerScheduler.scheduleDailyUpdate(this)
+
             val ids = AppWidgetManager.getInstance(application).getAppWidgetIds(ComponentName(application, IslamicWidgetProvider::class.java))
             if (ids.isNotEmpty()) {
                 sendBroadcast(Intent(this, IslamicWidgetProvider::class.java).apply {
@@ -1257,7 +1278,7 @@ class MainActivity : AppCompatActivity() {
                 })
             }
 
-            Log.d("MainActivity", "Widget broadcast sent (debounced)")
+            Log.d("MainActivity", "Schedule updated & widget broadcast sent (debounced)")
         } catch (e: Exception) {
             Log.e("MainActivity", "Error sending widget broadcast", e)
         }
@@ -1302,6 +1323,7 @@ class MainActivity : AppCompatActivity() {
                 .setPositiveButton(getString(R.string.dialog_yes)) { _, _ ->
                     findViewById<FrameLayout>(R.id.loading_overlay)?.visibility = View.VISIBLE
                     Handler(Looper.getMainLooper()).postDelayed({
+                        DndController.unmute(this, reason = "reset_button", force = true)
                         cancelAllScheduledAlarms()
                         settingsManager.restoreDefaults()
                         applyAppTheme("SYSTEM")
@@ -1341,28 +1363,8 @@ class MainActivity : AppCompatActivity() {
     private fun cancelAllScheduledAlarms() {
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
-        for (prayerId in 1..5) {
-            val rcMute = 10000 + prayerId
-            val rcUnmute = 20000 + prayerId
-            val rcAdzan = 30000 + prayerId
-
-            val muteIntent = Intent(this, SilentModeReceiver::class.java).apply { action = "ACTION_MUTE" }
-            val unmuteIntent = Intent(this, SilentModeReceiver::class.java).apply { action = "ACTION_UNMUTE" }
-            val adzanIntent = Intent(this, SilentModeReceiver::class.java).apply { action = "ACTION_PLAY_ADZAN" }
-
-            PendingIntent.getBroadcast(this, rcMute, muteIntent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.let { 
-                alarmManager.cancel(it)
-                it.cancel()
-            }
-            PendingIntent.getBroadcast(this, rcUnmute, unmuteIntent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.let { 
-                alarmManager.cancel(it)
-                it.cancel()
-            }
-            PendingIntent.getBroadcast(this, rcAdzan, adzanIntent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.let { 
-                alarmManager.cancel(it)
-                it.cancel()
-            }
-        }
+        settingsManager.cancelAllSilentAlarms()
+        PrayerScheduler.cancelDailyAlarms(this)
 
         val quoteIntent = Intent(this, QuoteWidgetProvider::class.java).apply {
             action = QuoteWidgetProvider.ACTION_RANDOM_QUOTE

@@ -149,20 +149,33 @@ class DeveloperModeHelper(private val activity: Activity) {
         prefs.edit()
             .putBoolean("IS_TEST_MODE_ACTIVE", true)
             .putBoolean("PENDING_UNMUTE", false)
-            .apply()
+            .commit()
 
         val adzanIntent = Intent(activity, SilentModeReceiver::class.java).apply {
             action = "ACTION_PLAY_ADZAN"
             putExtra("IS_SUBUH", false)
             putExtra("PRAYER_ID", 99)
             putExtra("PRAYER_TIME_MILLIS", targetMillis)
+            putExtra(DndController.EXTRA_IS_TEST, true)
         }
         val adzanPi = PendingIntent.getBroadcast(activity, 9901, adzanIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val muteIntent = Intent(activity, SilentModeReceiver::class.java).apply { action = "ACTION_MUTE" }
+        val muteIntent = Intent(activity, SilentModeReceiver::class.java).apply {
+            action = "ACTION_MUTE"
+            putExtra(DndController.EXTRA_PRAYER_ID, 99)
+            putExtra(DndController.EXTRA_WINDOW_START_MS, muteMillis)
+            putExtra(DndController.EXTRA_WINDOW_END_MS, unmuteMillis)
+            putExtra(DndController.EXTRA_IS_TEST, true)
+        }
         val mutePi = PendingIntent.getBroadcast(activity, 9902, muteIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val unmuteIntent = Intent(activity, SilentModeReceiver::class.java).apply { action = "ACTION_UNMUTE" }
+        val unmuteIntent = Intent(activity, SilentModeReceiver::class.java).apply {
+            action = "ACTION_UNMUTE"
+            putExtra(DndController.EXTRA_PRAYER_ID, 99)
+            putExtra(DndController.EXTRA_WINDOW_START_MS, muteMillis)
+            putExtra(DndController.EXTRA_WINDOW_END_MS, unmuteMillis)
+            putExtra(DndController.EXTRA_IS_TEST, true)
+        }
         val unmutePi = PendingIntent.getBroadcast(activity, 9903, unmuteIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -194,6 +207,8 @@ class DeveloperModeHelper(private val activity: Activity) {
             } else {
                 alarmManager.setExact(AlarmManager.RTC_WAKEUP, muteMillis, mutePi)
             }
+        } else {
+            alarmManager.cancel(mutePi)
         }
 
         if (afterMins > 0) {
@@ -227,7 +242,12 @@ class DeveloperModeHelper(private val activity: Activity) {
         prefs.edit()
             .putBoolean("IS_TEST_MODE_ACTIVE", false)
             .putBoolean("PENDING_UNMUTE", false)
-            .apply()
+            .commit()
+
+        if (DndController.isAppMuted(activity)) {
+            DndController.unmute(activity, reason = "dev_test_cancelled", force = true)
+        }
+        DndController.clearWindowKeyIfTest(activity)
 
         val adzanIntent = Intent(activity, SilentModeReceiver::class.java).apply { action = "ACTION_PLAY_ADZAN" }
         val muteIntent = Intent(activity, SilentModeReceiver::class.java).apply { action = "ACTION_MUTE" }
